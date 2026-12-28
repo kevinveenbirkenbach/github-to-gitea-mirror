@@ -10,7 +10,8 @@
 
 - **Every repository of your account:** public ones become public mirrors, private ones become private mirrors. Forks are included, repositories of an organisation are not.
 - **Always up to date:** Gitea fetches new commits by itself. This tool only sets the mirrors up.
-- **Visibility follows:** when a repository becomes private on GitHub, the next run makes its mirror private, before it does anything else. When it becomes public, the mirror follows as soon as it holds the newest commit and no branch or tag that GitHub does not show.
+- **Private stays private:** when a repository becomes private on GitHub, the next run makes its mirror private, before it does anything else.
+- **Private never becomes public by itself:** when a repository becomes public on GitHub, its mirror stays private and is named, because it may still hold your GitHub token and private commits. Delete it on Gitea and run `mirror` again: the new one is public and knows no token.
 - **Nothing private gets public by accident:** a public mirror whose repository is gone from GitHub, renamed or private becomes private. A mirror that holds an older repository of the same name is never published, only reported.
 - **A real check:** `check` compares the newest commit of the default branch on both sides. It does not trust the date Gitea shows, because Gitea renews that date after a failed update as well.
 - **Nothing is deleted:** a mirror stays when its repository disappears from GitHub. A repository on Gitea that is no mirror of yours is never touched; a public copy of something that is not public on GitHub is named.
@@ -48,7 +49,7 @@ GITEA_TOKEN=your_gitea_token
 | `GITHUB_TOKEN` | A token that can **only read**, for **all repositories**: `Contents` and `Metadata`. |
 | `GITEA_TOKEN` | `repository`: read and write, `user`: read. |
 
-Gitea has to fetch private repositories itself, so it stores the GitHub token for them. It never gets the token for a repository that was always public.
+Gitea has to fetch private repositories itself, so it stores the GitHub token for them. A public mirror never gets it.
 
 ## ▶️ Usage
 
@@ -66,15 +67,17 @@ python main.py --public-only   # leave private repositories out, needs no GITHUB
 
 `mirror` does not look whether a mirror is out of date. Only `check` does, so run `check` every day and let it warn you.
 
-`check` forgives a mirror for missing the pushes of the last 24 hours, and nothing older. Change that with `--max-age HOURS`. It reads the last 100 pushes; after more than that in one day it calls the mirror out of date.
+`check` forgives a mirror for missing the pushes of the last 24 hours, and nothing older. Change that with `--max-age HOURS`. It looks only at the last 100 pushes. A mirror that stands further back counts as out of date, however new those pushes are.
 
-Without a `GITHUB_TOKEN` GitHub answers only about 60 questions an hour, so `check --public-only` is good for about 50 repositories.
+Without a `GITHUB_TOKEN` GitHub answers only about 60 questions an hour, so `check --public-only` is good for about 50 repositories. Every mirror that is behind costs one question more.
 
 Some tokens do not tell how many private repositories you have. Then name the number yourself with `--private NUMBER`, so that a token that shows too few is noticed.
 
 ## 🩺 When a mirror is out of date
 
-Open the repository on Gitea, go to *Settings*, *Mirror Settings*, and enter a new GitHub token. The old one has probably expired. An older Gitea also needs this when a repository was public and is private now, and so does every mirror that `--public-only` made private, because Gitea got no token for it.
+Open the repository on Gitea, go to *Settings*, *Mirror Settings*, and enter a new GitHub token. The old one has probably expired. An older Gitea also needs this when a repository was public and is private now, and so does every mirror that `--public-only` made private while the repository is still on GitHub, because Gitea got no token for it.
+
+A repository that you deleted on GitHub cannot be fetched again, a new token does not help there. Its mirror becomes private and keeps the last state.
 
 ## 🙌 Acknowledgements
 

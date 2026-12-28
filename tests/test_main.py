@@ -109,7 +109,8 @@ class Servers(BaseHTTPRequestHandler):
         elif wanted["repo_name"] == "moved":
             self.answer(307, {})
         else:
-            self.answer(201, copy(wanted["repo_name"], private=wanted["private"] and not world["stubborn"]))
+            private = wanted["private"] and not world["stubborn"] and wanted["repo_name"] != "leaky"
+            self.answer(201, copy(wanted["repo_name"], private=private))
 
     def do_PATCH(self):
         world, wanted = self.server.world, self.body()
@@ -121,20 +122,9 @@ class Servers(BaseHTTPRequestHandler):
         self.answer(200, None if path.endswith("/null") else changed)
 
 
-def ref(name, commit):
-    return {"ref": f"refs/{name}", "object": {"sha": commit}}
-
-
-def heads(name, hub_head, tea_head, *extra):
-    """Args:
-        extra: more branches and tags the mirror holds.
-
-    Returns:
-        The answers for the newest commit of a repository, None for an empty one.
-    """
+def heads(name, hub_head, tea_head):
+    """Returns: the answers for the newest commit of a repository, None for an empty one."""
     return {
-        f"/repos/robot/{name}/git/matching-refs/": (200, [ref("heads/main", hub_head), ref("tags/v1", "1")]) if hub_head else (409, {}),
-        f"/api/v1/repos/robot/{name}/git/refs": (200, [ref("heads/main", tea_head), *extra]) if tea_head else (404, {}),
         f"/repos/robot/{name}/commits/main": (200, {"sha": hub_head}) if hub_head else (409, {}),
         f"/api/v1/repos/robot/{name}/branches/main": (200, {"commit": {"id": tea_head}}) if tea_head else (404, {}),
     }
@@ -258,24 +248,31 @@ class VisibilityTest(MirrorTest):
         self.assertEqual((1, [("POST", "a-old", True)]), (code, self.calls()))
         self.assertIn("older repository", printed)
 
-    def test_a_copy_is_published_only_with_the_newest_commit(self):
-        for held, wanted in (("1", (0, [("PATCH", "a", False)])), ("0", (1, [])), (None, (1, []))):
-            with self.subTest(held=held):
-                code, _ = self.start(["mirror"], [source("a")], [copy("a", private=True)], paths=heads("a", "1", held))
-                self.assertEqual(wanted, (code, self.calls()))
+    def test_a_private_mirror_never_becomes_public(self):
+        for action in ("mirror", "check"):
+            with self.subTest(action):
+                code, printed = self.start([action], [source("a")], [copy("a", private=True)], paths=heads("a", "1", "1"))
+                self.assertEqual((1, []), (code, self.calls()))
+                self.assertIn("delete it on Gitea", printed)
 
-    def test_a_copy_that_still_holds_something_hidden_is_not_published(self):
-        for extra, wanted in (
-            (ref("tags/v1", "1"), (0, [("PATCH", "a", False)])),
-            (ref("pull/1/head", "7"), (0, [("PATCH", "a", False)])),
-            (ref("heads/secret", "7"), (1, [])),
-            (ref("tags/v1", "7"), (1, [])),
-            (ref("notes/commits", "7"), (1, [])),
-        ):
-            with self.subTest(extra):
-                paths = heads("a", "1", "1", extra)
-                code, _ = self.start(["mirror"], [source("a")], [copy("a", private=True)], paths=paths)
-                self.assertEqual(wanted, (code, self.calls()))
+    def test_a_list_with_gaps_hides_what_is_surely_private_and_nothing_else(self):
+        hub = [source("a", private=True), source("new")]
+        found = [copy("a"), copy("not-listed")]
+        for gap in ({"public": 2}, {"account": {"login": "robot", "owned_private_repos": 2}}, {"account": {"login": "robot"}}):
+            with self.subTest(gap):
+                code, printed = self.start(["mirror"], hub, [dict(one) for one in found], **gap)
+                self.assertEqual((1, [("PATCH", "a", True)]), (code, self.calls()))
+                self.assertIn("not-listed: is public on Gitea", printed)
+
+    def test_no_key_for_a_mirror_that_is_fetched_without_https(self):
+        found = [copy("a", original_url="http://github.com/robot/a.git")]
+        code, printed = self.start(["mirror"], [source("a", private=True)], found)
+        self.assertEqual((1, [("PATCH", "a", {"private": True})]), (code, self.server.world["calls"]))
+        self.assertIn("without https", printed)
+
+    def test_a_new_mirror_that_came_out_public_is_hidden_at_once(self):
+        code, _ = self.start(["mirror"], [source("leaky", private=True)], [])
+        self.assertEqual((0, [("POST", "leaky", True), ("PATCH", "leaky", True)]), (code, self.calls()))
 
     def test_what_could_not_be_hidden_is_never_called_private(self):
         code, printed = self.start(["mirror"], [source("null", private=True)], [copy("null")], paths=heads("null", "1", "0"))

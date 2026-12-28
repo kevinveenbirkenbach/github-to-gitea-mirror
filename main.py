@@ -31,7 +31,6 @@ MIGRATE_SECONDS = 1800
 LONGEST_MESSAGE = 400
 NO_COMMIT = "0" * 40
 CLOCKS_DIFFER = timedelta(minutes=5)
-PULLS = "refs/pull/"
 KEYS = ("GITEA_TOKEN", "GITHUB_TOKEN")
 
 
@@ -88,10 +87,6 @@ def moment(text):
     return datetime.fromisoformat(text)
 
 
-def visibility(private):
-    return "private" if private else "public"
-
-
 def older(source, copy):
     return moment(copy["created_at"]) < moment(source["created_at"]) - CLOCKS_DIFFER
 
@@ -104,6 +99,8 @@ def foreign(source, copy):
         return f"the mirror on Gitea copies {address(copy['original_url'])}; rename it there"
     if older(source, copy):
         return "the mirror on Gitea holds an older repository of the same name; rename it there"
+    if copy["private"] and not source["private"]:
+        return "is public on GitHub now, but the mirror may hold a key and private commits; delete it on Gitea and run mirror again"
     return None
 
 
@@ -112,26 +109,27 @@ def listed_by_github(github, user, private):
         private: how many private repositories there are at least, None to take the number GitHub names.
 
     Returns:
-        The repositories of the user; without a key only the public ones.
+        The repositories of the user, without a key only the public ones, and what is missing in the list or None.
     """
+    short = None
     if github.key:
         account = github.call("GET", "/user", ())
         if account["login"].lower() != user.lower():
             raise Problem(f"GITHUB_TOKEN belongs to {account['login']}, not to {user}; use a key of {user}")
-        known = [number for number in (account.get("owned_private_repos"), private) if number is not None]
-        if not known:
-            raise Problem("GITHUB_TOKEN does not tell how many private repositories there are; name the number with --private")
         listed = github.pages("/user/repos", {**GITHUB_PAGE, "affiliation": "owner"})
+        known = [number for number in (account.get("owned_private_repos"), private) if number is not None]
         found = sum(one["private"] for one in listed)
-        if found < max(known):
-            raise Problem(f"GITHUB_TOKEN shows {found} of {max(known)} private repositories; allow it to read all of them")
+        if not known:
+            short = "GITHUB_TOKEN does not tell how many private repositories there are; name the number with --private"
+        elif found < max(known):
+            short = f"GITHUB_TOKEN shows {found} of {max(known)} private repositories; allow it to read all of them"
     else:
         listed = github.pages(f"/users/{user}/repos", {**GITHUB_PAGE, "type": "owner"})
     expected = github.call("GET", f"/users/{user}", ())["public_repos"]
     found = sum(not one["private"] for one in listed)
     if found < expected:
-        raise Problem(f"GitHub lists {found} of {expected} public repositories; run it again later")
-    return listed
+        short = f"GitHub lists {found} of {expected} public repositories; run it again later"
+    return listed, short
 
 
 @dataclass
@@ -166,19 +164,19 @@ class Sync:
     def copy_of(self, source):
         return next((one for one in self.copies if one["name"].lower() == source["name"].lower()), None)
 
-    def show(self, copy, private, more):
-        path = f"/repos/{self.user}/{copy['name']}"
-        changed = self.gitea.call("PATCH", path, (), json={"private": private, **more})
-        if not changed or changed["private"] != private:
-            raise Problem(f"Gitea did not make it {visibility(private)}; do it there by hand")
-        copy["private"] = private
-        return f"is {visibility(private)} now"
-
     def hide(self, copy):
+        """Returns: what was done. Gitea gets the key only for a private repository that it fetches over https."""
         source = self.source_of(copy)
-        if source is None or not source["private"]:
-            return self.show(copy, True, {})
-        return self.show(copy, True, {"mirror_username": self.login[0], "mirror_password": self.login[1]})
+        needs_key = source is not None and source["private"]
+        is_safe = urlsplit(copy["original_url"]).scheme == "https"
+        key = {"mirror_username": self.login[0], "mirror_password": self.login[1]} if needs_key and is_safe else {}
+        changed = self.gitea.call("PATCH", f"/repos/{self.user}/{copy['name']}", (), json={"private": True, **key})
+        if not changed or not changed["private"]:
+            raise Problem("Gitea did not make it private; do it there by hand")
+        copy["private"] = True
+        if needs_key and not is_safe:
+            raise Problem("is private now, but Gitea fetches it without https and gets no key; delete it there and run it again")
+        return "is private now"
 
     def create(self, source):
         wanted = {
@@ -192,9 +190,11 @@ class Sync:
         if source["private"]:
             wanted |= {"auth_username": self.login[0], "auth_password": self.login[1]}
         made = self.gitea.call("POST", "/repos/migrate", (), timeout=MIGRATE_SECONDS, json=wanted)
-        if made["private"] != source["private"]:
-            raise Problem(f"Gitea made the new mirror {visibility(made['private'])}; run it again to correct that")
-        return f"is mirrored now, {visibility(source['private'])}"
+        if source["private"] and not made["private"]:
+            self.hide(made)
+        elif made["private"] != source["private"]:
+            raise Problem("Gitea made the new mirror private; its settings seem to forbid public ones")
+        return f"is mirrored now, {'private' if source['private'] else 'public'}"
 
     def mirror(self, source):
         """Returns: what was done, or None when nothing was to do."""
@@ -203,22 +203,7 @@ class Sync:
             return self.create(source)
         if reason := foreign(source, copy):
             raise Problem(reason)
-        if copy["private"] == source["private"]:
-            return None
-        if source["private"]:
-            return self.hide(copy)
-        if self.head(source) != self.held(source, copy):
-            raise Problem("stays private until Gitea has fetched the newest commit; run it again later")
-        if extra := self.beyond(source, copy):
-            raise Problem(f"stays private while it holds what GitHub does not show: {', '.join(extra)}; run it again later")
-        return self.show(copy, False, {})
-
-    def beyond(self, source, copy):
-        """Returns: the branches, tags and other references of the mirror that GitHub does not have at the same commit."""
-        shown = self.github.call("GET", f"/repos/{source['full_name']}/git/matching-refs/", (409,)) or []
-        there = {(one["ref"], one["object"]["sha"]) for one in shown}
-        here = self.gitea.call("GET", f"/repos/{self.user}/{copy['name']}/git/refs", (404, 409)) or []
-        return [one["ref"] for one in here if not one["ref"].startswith(PULLS) and (one["ref"], one["object"]["sha"]) not in there]
+        return None
 
     def head(self, source):
         path = f"/repos/{source['full_name']}/commits/{quote(source['default_branch'], safe='/')}"
@@ -236,8 +221,6 @@ class Sync:
             raise Problem("has no mirror; run mirror")
         if reason := foreign(source, copy):
             raise Problem(reason)
-        if copy["private"] != source["private"]:
-            raise Problem(f"is {visibility(source['private'])} on GitHub and {visibility(copy['private'])} on Gitea; run mirror")
         held = self.held(source, copy)
         if self.head(source) != held and not self.late(source, held):
             raise Problem("is out of date; look at its mirror settings on Gitea, the key for GitHub may have expired")
@@ -255,7 +238,7 @@ def run(options, settings, say):
     github = Api(GITHUB_API, key)
     gitea = Api(settings["GITEA_URL"].rstrip("/") + "/api/v1", settings["GITEA_TOKEN"])
     user, owner = settings["GITHUB_USER"], settings["GITEA_USER"]
-    sources = listed_by_github(github, user, options.private)
+    sources, short = listed_by_github(github, user, options.private)
     copies = gitea.pages(f"/users/{owner}/repos", GITEA_PAGE)
     oldest = datetime.now(UTC) - timedelta(hours=options.max_age)
     sync = Sync(github, gitea, owner, (user, key), oldest, sources, copies)
@@ -273,12 +256,16 @@ def run(options, settings, say):
             report(name, problem)
 
     for copy in filter(sync.exposed, copies):
-        if not copy["mirror"]:
+        if short and sync.source_of(copy) is None:
+            report(copy["name"], "is public on Gitea and missing in the incomplete list from GitHub; look whether it may stay public")
+        elif not copy["mirror"]:
             report(copy["name"], "is a public copy on Gitea of what is not public on GitHub; make it private there")
         elif options.action == "mirror":
             step(copy["name"], sync.hide, copy)
         else:
             report(copy["name"], "is public on Gitea and not on GitHub; run mirror")
+    if short:
+        raise Problem(short)
     for source in sorted(sources, key=lambda one: one["name"]):
         step(source["name"], sync.mirror if options.action == "mirror" else sync.check, source)
     left_out = ", private repositories not looked at" if options.public_only else ""
