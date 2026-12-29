@@ -69,7 +69,7 @@ python main.py --public-only   # leave private repositories out, needs no GITHUB
 
 `check` forgives a mirror for missing the pushes of the last 24 hours, and nothing older. Change that with `--max-age HOURS`. It looks only at the last 100 pushes. A mirror that stands further back counts as out of date, however new those pushes are.
 
-Without a `GITHUB_TOKEN` GitHub answers only about 60 questions an hour, so `check --public-only` is good for about 50 repositories. Every mirror that is behind costs one question more, and every empty one two. When the limit is reached, the message says so. A `GITHUB_TOKEN` that can only read raises it to 5000.
+Without a `GITHUB_TOKEN` GitHub answers only about 60 questions an hour, so `check --public-only` is good for about 50 repositories. Every mirror that is behind or empty costs one question more. When the limit is reached, the message says so. A `GITHUB_TOKEN` that can only read raises it to 5000.
 
 Some tokens do not tell how many private repositories you have. Then name the number yourself with `--private NUMBER`, so that a token that shows too few is noticed.
 

@@ -31,6 +31,7 @@ MIGRATE_SECONDS = 1800
 LONGEST_MESSAGE = 400
 NO_COMMIT = "0" * 40
 CLOCKS_DIFFER = timedelta(minutes=5)
+SAME_SECOND = timedelta(seconds=1)
 KEYS = ("GITEA_TOKEN", "GITHUB_TOKEN")
 
 
@@ -231,6 +232,8 @@ class Sync:
             raise Problem("has no mirror; run mirror")
         if reason := foreign(source, copy) or self.cut_short(source, copy):
             raise Problem(reason)
+        if copy["empty"]:
+            return
         held = self.held(source, copy)
         if self.head(source) != held and not self.late(source, held):
             raise Problem("is out of date; look at its mirror settings on Gitea, the key for GitHub may have expired")
@@ -245,7 +248,7 @@ class Sync:
         return (held or NO_COMMIT) in self.stood_before(source, self.oldest)
 
     def cut_short(self, source, copy):
-        since = max(moment(copy["created_at"]), self.oldest)
+        since = max(moment(copy["created_at"]) - SAME_SECOND, self.oldest)
         if not copy["empty"] or self.head(source) is None or NO_COMMIT in self.stood_before(source, since):
             return None
         return (

@@ -365,6 +365,21 @@ class EmptyTest(MirrorTest):
                 first = [{"timestamp": hours_ago(1), "before": main.NO_COMMIT}]
                 self.assertEqual((0, False), self.named(action, "1", first))
 
+    def test_a_first_push_in_the_second_the_mirror_was_made_only_waits(self):
+        moment = (datetime.now(UTC) - timedelta(hours=1)).replace(microsecond=0)
+        for action in ("mirror", "check"):
+            for apart, wanted in ((0, 0), (1, 1)):
+                with self.subTest(action=action, apart=apart):
+                    empty = copy("a", empty=True, created_at=(moment + timedelta(seconds=apart)).isoformat())
+                    first = [{"timestamp": moment.isoformat(), "before": main.NO_COMMIT}]
+                    code, _ = self.start([action], [source("a")], [empty], paths=heads("a", "1", None), pushes=first)
+                    self.assertEqual(wanted, code)
+
+    def test_a_check_asks_github_only_twice_about_an_empty_mirror(self):
+        self.named("check", "1", [{"timestamp": hours_ago(1), "before": main.NO_COMMIT}])
+        asked = [path for path in self.server.world["seen"] if path.startswith("/repos/robot/a/")]
+        self.assertEqual(["/repos/robot/a/commits/main", "/repos/robot/a/activity"], asked)
+
     def test_a_mirror_that_stays_empty_after_the_branch_was_made_anew_is_named(self):
         for action in ("mirror", "check"):
             with self.subTest(action):
