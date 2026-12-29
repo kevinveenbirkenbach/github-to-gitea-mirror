@@ -38,6 +38,10 @@ class Problem(Exception):
     pass
 
 
+def limited(answer):
+    return answer.status_code in (403, 429) and answer.headers.get("X-RateLimit-Remaining") == "0"
+
+
 class Api:
     def __init__(self, base, key):
         self.base = base
@@ -62,6 +66,12 @@ class Api:
         answer = self.session.request(method, self.base + path, allow_redirects=False, **options)
         if answer.status_code in absent:
             return None
+        if self.base == GITHUB_API and limited(answer):
+            raise Problem(
+                "the rate limit of GitHub is reached for this GITHUB_TOKEN; run it again in an hour"
+                if self.key
+                else "the rate limit of GitHub is reached; a GITHUB_TOKEN that can only read raises it, so set one and leave --public-only out, or run it again in an hour"
+            )
         if answer.status_code >= 300:
             raise Problem(f"{method} {path} answers {answer.status_code}: {answer.text}")
         return answer.json()
@@ -201,7 +211,7 @@ class Sync:
         copy = self.copy_of(source)
         if copy is None:
             return self.create(source)
-        if reason := foreign(source, copy):
+        if reason := foreign(source, copy) or self.cut_short(source, copy):
             raise Problem(reason)
         return None
 
@@ -219,17 +229,29 @@ class Sync:
         copy = self.copy_of(source)
         if copy is None:
             raise Problem("has no mirror; run mirror")
-        if reason := foreign(source, copy):
+        if reason := foreign(source, copy) or self.cut_short(source, copy):
             raise Problem(reason)
         held = self.held(source, copy)
         if self.head(source) != held and not self.late(source, held):
             raise Problem("is out of date; look at its mirror settings on Gitea, the key for GitHub may have expired")
 
-    def late(self, source, held):
-        """Returns: whether the mirror stands where the branch stood before a push that is newer than oldest."""
+    def stood_before(self, source, since):
         params = {**GITHUB_PAGE, "ref": f"refs/heads/{source['default_branch']}"}
         pushes = self.github.call("GET", f"/repos/{source['full_name']}/activity", (), params=params)
-        return (held or NO_COMMIT) in [one["before"] for one in pushes if moment(one["timestamp"]) > self.oldest]
+        return [one["before"] for one in pushes if moment(one["timestamp"]) > since]
+
+    def late(self, source, held):
+        """Returns: whether the mirror stands where the branch stood before a push that is newer than oldest."""
+        return (held or NO_COMMIT) in self.stood_before(source, self.oldest)
+
+    def cut_short(self, source, copy):
+        since = max(moment(copy["created_at"]), self.oldest)
+        if not copy["empty"] or self.head(source) is None or NO_COMMIT in self.stood_before(source, since):
+            return None
+        return (
+            "is empty on Gitea and has commits on GitHub, so its first copy was cut short; when Gitea copies it no more, "
+            "raise MIGRATE under [git.timeout] in app.ini of the server, delete the empty mirror on Gitea and run mirror again"
+        )
 
 
 def run(options, settings, say):

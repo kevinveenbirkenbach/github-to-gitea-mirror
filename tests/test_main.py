@@ -40,6 +40,7 @@ def copy(name, **changes):
         "name": name,
         "private": False,
         "mirror": True,
+        "empty": False,
         "original_url": f"https://github.com/robot/{name}.git",
         "created_at": LATER,
         **changes,
@@ -52,6 +53,7 @@ class Servers(BaseHTTPRequestHandler):
 
     def answer(self, status, body):
         self.send_response(status)
+        self.send_header("X-RateLimit-Remaining", "0" if self.server.world["limited"] or status == 429 else "59")
         if status == 307:
             self.send_header("Location", "/elsewhere")
         self.end_headers()
@@ -64,6 +66,9 @@ class Servers(BaseHTTPRequestHandler):
         """Returns: the path, None after a refusal because the wrong key came along."""
         world, path = self.server.world, unquote(urlsplit(self.path).path)
         world["seen"].append(path)
+        if world["limited"] and not path.startswith("/api/v1/"):
+            self.answer(world["limited"], {"message": "API rate limit exceeded"})
+            return None
         wanted = f"token {TEA_KEY}" if path.startswith("/api/v1/") else world["hub_header"]
         if self.headers["Authorization"] == wanted:
             return path
@@ -154,6 +159,7 @@ class MirrorTest(unittest.TestCase):
             "public": sum(not one["private"] for one in hub),
             "hub_header": None if "--public-only" in arguments else f"token {HUB_KEY}",
             "stubborn": False,
+            "limited": None,
             "calls": [],
             "seen": [],
             **{name: value for name, value in changes.items() if name.islower()},
@@ -333,6 +339,61 @@ class CompleteTest(MirrorTest):
         code, printed = self.start(["check", "--public-only"], [], [], GITHUB_TOKEN="")
         self.assertEqual(0, code)
         self.assertIn("private repositories not looked at", printed)
+
+
+class EmptyTest(MirrorTest):
+    def named(self, action, hub_head, pushes):
+        empty = copy("a", empty=True)
+        code, printed = self.start([action], [source("a")], [empty], paths=heads("a", hub_head, None), pushes=pushes)
+        self.assertEqual([], self.calls())
+        return code, "raise MIGRATE under [git.timeout]" in printed and "delete the empty mirror" in printed
+
+    def test_an_empty_mirror_of_a_repository_with_commits_is_named_and_not_touched(self):
+        early = [{"timestamp": LONG_AGO, "before": main.NO_COMMIT}, {"timestamp": hours_ago(1), "before": "1"}]
+        for action in ("mirror", "check"):
+            with self.subTest(action):
+                self.assertEqual((1, True), self.named(action, "2", early))
+
+    def test_an_empty_mirror_of_an_empty_repository_is_right(self):
+        for action in ("mirror", "check"):
+            with self.subTest(action):
+                self.assertEqual((0, False), self.named(action, None, []))
+
+    def test_a_mirror_that_is_older_than_the_first_commit_only_waits_for_its_next_update(self):
+        for action in ("mirror", "check"):
+            with self.subTest(action):
+                first = [{"timestamp": hours_ago(1), "before": main.NO_COMMIT}]
+                self.assertEqual((0, False), self.named(action, "1", first))
+
+    def test_a_mirror_that_stays_empty_after_the_branch_was_made_anew_is_named(self):
+        for action in ("mirror", "check"):
+            with self.subTest(action):
+                anew = [{"timestamp": hours_ago(72), "before": main.NO_COMMIT}]
+                self.assertEqual((1, True), self.named(action, "1", anew))
+
+
+class LimitTest(MirrorTest):
+    def test_a_limit_of_gitea_is_not_told_as_the_one_of_github(self):
+        paths = heads("a", "1", "1") | {"/api/v1/repos/robot/a/branches/main": (429, {"message": "slow down"})}
+        code, printed = self.start(["check"], [source("a")], [copy("a")], paths=paths)
+        self.assertEqual(1, code)
+        self.assertIn("slow down", printed)
+        self.assertNotIn("rate limit of GitHub", printed)
+
+    def test_a_rate_limit_is_told_with_what_raises_it(self):
+        for status in (403, 429):
+            for arguments, wanted in (([], "for this GITHUB_TOKEN"), (["--public-only"], "a GITHUB_TOKEN that can only read raises it")):
+                with self.subTest(status=status, arguments=arguments):
+                    code, printed = self.start(["check", *arguments], [source("a")], [copy("a")], limited=status)
+                    self.assertEqual((1, []), (code, self.calls()))
+                    self.assertIn(wanted, printed)
+
+    def test_another_refusal_is_no_rate_limit(self):
+        paths = heads("a", "1", "1") | {"/repos/robot/a/commits/main": (403, {"message": "Resource not accessible"})}
+        code, printed = self.start(["check"], [source("a")], [copy("a")], paths=paths)
+        self.assertEqual(1, code)
+        self.assertIn("Resource not accessible", printed)
+        self.assertNotIn("rate limit", printed)
 
 
 class CheckTest(MirrorTest):
